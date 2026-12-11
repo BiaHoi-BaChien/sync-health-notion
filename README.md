@@ -186,9 +186,11 @@ apksigner verify --print-certs (Get-ChildItem app\build\outputs\apk\release\*.ap
 
 ## GitHub release automation
 
-Every push to GitHub builds a debug APK. Download it from the workflow run's `Artifacts` section. The artifact name includes the commit SHA and is retained for 14 days. This APK is signed with Android's debug key and is intended for development verification only.
+Every push runs the unit tests and builds both the debug APK and the unsigned release variant. Download the debug APK from the workflow run's `Artifacts` section. The artifact name includes the commit SHA and is retained for 14 days. This APK is signed with Android's debug key and is intended for development verification only.
 
-When source is pushed or merged into `main` with an increased `appVersionCode`, GitHub Actions builds a signed release APK with `assembleRelease`, verifies its signature, and creates a GitHub Release with the APK attached. Changes that leave `appVersionCode` unchanged skip the release build. A decrease fails the workflow.
+When a push to `main` increases `appVersionCode`, a read-only job builds an unsigned APK with `-PciUnsignedRelease=true`. A separate runner signs it with the existing upload key and verifies the signature with Android SDK `apksigner`. Only the final job can publish the signed APK to GitHub Releases. Changes that leave `appVersionCode` unchanged skip the release build. A decrease fails the workflow.
+
+The wrapper checks the Gradle distribution against its pinned SHA-256. Gradle checks plugins, dependencies and their metadata against `gradle/verification-metadata.xml`. For a dependency update, regenerate the affected checksums locally, compare new digests with the publisher's artifacts and review the diff before committing. CI always uses strict verification. When updating Gradle itself, check the distribution and wrapper JAR hashes against the [official Gradle checksums](https://gradle.org/release-checksums/).
 
 Before every release, increment `appVersionCode` in `app/build.gradle.kts`. Update `appVersionName` when the user-visible version should change. Release tags and APK filenames include both values to remain unique and identifiable.
 

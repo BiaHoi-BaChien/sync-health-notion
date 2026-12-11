@@ -8,28 +8,31 @@ permissions:
 
 jobs:
   build:
-    name: Build debug APK
+    name: Test and build APKs
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up JDK
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
-      - name: Make Gradle wrapper executable
-        run: chmod +x gradlew
-
-      - name: Build debug APK
-        run: ./gradlew assembleDebug
+      - name: Verify Gradle inputs, run unit tests and build APKs
+        shell: bash
+        run: |
+          echo '55243ef57851f12b070ad14f7f5bb8302daceeebc5bce5ece5fa6edb23e1145c  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check --strict
+          grep -Eq '^distributionSha256Sum=[a-f0-9]{64}$' gradle/wrapper/gradle-wrapper.properties
+          test -s gradle/verification-metadata.xml
+          java -jar gradle/wrapper/gradle-wrapper.jar --dependency-verification=strict -PciUnsignedRelease=true testDebugUnitTest assembleDebug assembleRelease
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: sync-health-notion-debug-${{ github.sha }}
           path: app/build/outputs/apk/debug/*.apk
