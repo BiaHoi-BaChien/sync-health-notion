@@ -86,6 +86,8 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedReader
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
@@ -1858,8 +1860,8 @@ class MainActivity : ComponentActivity() {
                         .get()
                         .nextScheduleTimeMillisOrNull()
                 }.getOrNull()
-            } ?: nextAutoSyncTimeMillis(autoSyncTime)
-            autoSyncNextRunText.text = displayTimestampMillis(nextRunAtMillis)
+            }
+            autoSyncNextRunText.text = nextRunAtMillis?.let(::displayTimestampMillis) ?: "次回予約を確認できません"
         }
     }
 
@@ -3988,13 +3990,10 @@ private fun clearAutoSyncFailureDetailsPreference(context: Context) {
 
 private fun List<WorkInfo>.nextScheduleTimeMillisOrNull(): Long? {
     return asSequence()
+        .filter { it.state == WorkInfo.State.ENQUEUED }
         .map { it.nextScheduleTimeMillis }
-        .filter { it > 0L }
+        .filter { it in 1 until Long.MAX_VALUE }
         .minOrNull()
-}
-
-private fun nextAutoSyncTimeMillis(autoSyncTime: String): Long {
-    return System.currentTimeMillis() + initialAutoSyncDelayMillis(autoSyncTime)
 }
 
 private fun displayTimestampMillis(timestampMillis: Long): String {
@@ -4125,27 +4124,57 @@ class AutoSyncWorker(
             return Result.success()
         }
 
-        return try {
-            val result = HealthNotionSyncEngine.syncConfigured(
-                client,
-                config,
-                DEFAULT_LOOKBACK_DAYS,
-                applicationContext.packageName
-            )
-            recordAutoSyncSuccess(applicationContext, result)
-            scheduleNextAutoSync(applicationContext)
-            Result.success()
-        } catch (_: CancellationException) {
-            Result.retry()
-        } catch (e: Exception) {
-            if (isRetryableAutoSyncError(e)) {
-                Result.retry()
-            } else {
-                recordAutoSyncFailure(applicationContext, "失敗", workerErrorMessage(e))
-                Result.failure()
-            }
-        }
+        val retry = runAutoSyncCycle(
+            sync = { onFailure ->
+                HealthNotionSyncEngine.syncConfigured(
+                    client, config, DEFAULT_LOOKBACK_DAYS, applicationContext.packageName, onFailure
+                )
+            },
+            recordSuccess = { recordAutoSyncSuccess(applicationContext, it) },
+            recordFailure = { recordAutoSyncFailure(applicationContext, "失敗", workerErrorMessage(it)) },
+            scheduleNext = { scheduleNextAutoSync(applicationContext) }
+        )
+        // An appended WorkManager request depends on this worker completing successfully.
+        return if (retry) Result.retry() else Result.success()
     }
+}
+
+internal suspend fun runAutoSyncCycle(
+    sync: suspend ((Exception) -> Unit) -> SyncResultCounts,
+    recordSuccess: (SyncResultCounts) -> Unit,
+    recordFailure: (Exception) -> Unit,
+    scheduleNext: () -> Unit
+): Boolean {
+    var failure: Exception? = null
+    val counts = try {
+        sync { if (failure == null) failure = it }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        if (isRetryableAutoSyncError(e)) {
+            failure?.let(recordFailure)
+            return true
+        }
+        if (failure == null) failure = e
+        null
+    }
+    val error = failure
+    if (error != null) recordFailure(error) else recordSuccess(checkNotNull(counts))
+    scheduleNext()
+    return false
+}
+
+internal suspend fun syncSource(
+    onFailure: ((Exception) -> Unit)?,
+    sync: suspend () -> Int
+): Int? = try {
+    sync()
+} catch (e: CancellationException) {
+    throw e
+} catch (e: Exception) {
+    if (onFailure == null || isRetryableAutoSyncError(e)) throw e
+    onFailure(e)
+    null
 }
 
 private object HealthNotionSyncEngine {
@@ -4153,23 +4182,19 @@ private object HealthNotionSyncEngine {
         client: HealthConnectClient,
         config: SyncConfig,
         lookbackDays: Long,
-        applicationPackageName: String
-    ): SyncResultCounts {
-        val steps = if (config.hasStepsSettings()) {
+        applicationPackageName: String,
+        onFailure: ((Exception) -> Unit)? = null
+    ): SyncResultCounts = SyncResultCounts(
+        steps = if (config.hasStepsSettings()) syncSource(onFailure) {
             syncSteps(client, config, lookbackDays, applicationPackageName)
-        } else 0
-        val vitals = if (config.hasVitalsSettings()) {
+        } else null,
+        vitals = if (config.hasVitalsSettings()) syncSource(onFailure) {
             syncVitals(client, config, lookbackDays, applicationPackageName)
-        } else 0
-        val weight = if (config.hasWeightSettings()) {
+        } else null,
+        weight = if (config.hasWeightSettings()) syncSource(onFailure) {
             syncWeight(client, config, lookbackDays, applicationPackageName)
-        } else 0
-        return SyncResultCounts(
-            steps = steps.takeIf { config.hasStepsSettings() },
-            vitals = vitals.takeIf { config.hasVitalsSettings() },
-            weight = weight.takeIf { config.hasWeightSettings() }
-        )
-    }
+        } else null
+    )
 
     suspend fun syncSteps(
         client: HealthConnectClient,
@@ -5020,7 +5045,7 @@ private class NotionClient(private val config: SyncConfig) {
             dataSourceId = config.vitalsDataSourceId,
             dateProperty = config.vitalsMeasuredAtProperty,
             lookbackDays = lookbackDays
-        ).mapNotNull { page ->
+        ) { page ->
             page.toVitalMeasurement()?.let { NotionVitalPage(page.id, it) }
         }.associateLatestByMinute { it.measurement.measuredAt }
     }
@@ -5050,7 +5075,7 @@ private class NotionClient(private val config: SyncConfig) {
             dataSourceId = config.weightDataSourceId,
             dateProperty = config.weightMeasuredAtProperty,
             lookbackDays = lookbackDays
-        ).mapNotNull { page ->
+        ) { page ->
             page.toWeightMeasurement()?.let { NotionWeightPage(page.id, it) }
         }.associateLatestByMinute { it.measurement.measuredAt }
     }
@@ -5060,7 +5085,7 @@ private class NotionClient(private val config: SyncConfig) {
             dataSourceId = config.vitalsDataSourceId,
             dateProperty = config.vitalsMeasuredAtProperty,
             lookbackDays = lookbackDays
-        ).mapNotNull { it.toHealthConnectVitalMeasurement() }
+        ) { it.toHealthConnectVitalMeasurement() }
     }
 
     fun readWeightMeasurements(lookbackDays: Long): List<WeightMeasurement> {
@@ -5068,19 +5093,20 @@ private class NotionClient(private val config: SyncConfig) {
             dataSourceId = config.weightDataSourceId,
             dateProperty = config.weightMeasuredAtProperty,
             lookbackDays = lookbackDays
-        ).mapNotNull { it.toHealthConnectWeightMeasurement() }
+        ) { it.toHealthConnectWeightMeasurement() }
     }
 
-    private fun readMeasurementPages(
+    private fun <T : Any> readMeasurementPages(
         dataSourceId: String,
         dateProperty: String,
-        lookbackDays: Long
-    ): List<NotionMeasurementPage> {
+        lookbackDays: Long,
+        project: (NotionMeasurementPage) -> T?
+    ): List<T> {
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
         val start = today.minusDays(lookbackDays).atStartOfDay(zone).toInstant().toNotionDateTime()
         val end = today.plusDays(1).atStartOfDay(zone).toInstant().toNotionDateTime()
-        val pages = mutableListOf<NotionMeasurementPage>()
+        val pages = mutableListOf<T>()
         var cursor: String? = null
         var pageNumber = 0
         var totalRowCount = 0
@@ -5118,7 +5144,7 @@ private class NotionClient(private val config: SyncConfig) {
             for (index in 0 until results.length()) {
                 val page = results.optJSONObject(index) ?: continue
                 val properties = page.optJSONObject("properties") ?: continue
-                pages.add(NotionMeasurementPage(page.optString("id"), properties))
+                project(NotionMeasurementPage(page.optString("id"), properties))?.let(pages::add)
             }
             cursor = nextCursor
             cursor?.let { seenCursors.add(it) }
@@ -5340,7 +5366,7 @@ private class NotionClient(private val config: SyncConfig) {
         val requestStatus = response.optJSONObject("request_status") ?: return
         val type = requestStatus.optString("type")
         val reason = requestStatus.optString("incomplete_reason")
-        incompleteQueryError(type, reason)?.let { throw IllegalStateException(it) }
+        incompleteQueryError(type, reason)?.let { throw NotionSyncDataException(it) }
     }
 
     private fun request(method: String, endpoint: String, body: JSONObject? = null): JSONObject {
@@ -5364,9 +5390,7 @@ private class NotionClient(private val config: SyncConfig) {
 
                 val status = connection.responseCode
                 val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-                val text = stream?.let {
-                    BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() }
-                }.orEmpty()
+                val text = stream?.use { readNotionResponse(it) }.orEmpty()
                 if (status in 200..299) {
                     return if (text.isBlank()) JSONObject() else JSONObject(text)
                 }
@@ -5394,6 +5418,22 @@ private class NotionClient(private val config: SyncConfig) {
         }
         error("Notion API request exhausted retries")
     }
+}
+
+// Bound the bytes delivered by the stream, including responses without a Content-Length.
+internal fun readNotionResponse(stream: InputStream, maxBytes: Int = 4 * 1024 * 1024): String {
+    require(maxBytes in 0 until Int.MAX_VALUE)
+    val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+    val output = ByteArrayOutputStream()
+    while (true) {
+        val count = stream.read(buffer, 0, minOf(buffer.size, maxBytes - output.size() + 1))
+        if (count < 0) break
+        if (count > maxBytes - output.size()) {
+            throw NotionSyncDataException("Notion APIの応答サイズが上限を超えました。不要な列やデータ量を確認してください。")
+        }
+        output.write(buffer, 0, count)
+    }
+    return output.toString(Charsets.UTF_8.name())
 }
 
 internal fun notionDatabaseUrl(databaseId: String): String {
@@ -5457,7 +5497,7 @@ internal fun notionTimestampSortValue(timestamp: Instant?): Instant =
 private const val AUTO_SYNC_WORK_NAME = "health_notion_auto_sync"
 private const val AUTO_SYNC_TIME_KEY = "autoSyncTime"
 private const val AUTO_SYNC_SCHEDULE_VERSION_KEY = "autoSyncScheduleVersion"
-private const val AUTO_SYNC_SCHEDULE_VERSION = 2
+private const val AUTO_SYNC_SCHEDULE_VERSION = 3
 private const val AUTO_SYNC_OFF = "off"
 private const val AUTO_SYNC_RESULT_KEY = "autoSyncResult"
 private const val AUTO_SYNC_LAST_SUCCESS_AT_KEY = "autoSyncLastSuccessAt"
@@ -5599,7 +5639,7 @@ private data class AppRelease(
 
 internal class NotionSyncDataException(message: String) : RuntimeException(message)
 
-private class NotionRequestException(
+internal class NotionRequestException(
     private val status: Int,
     private val notionCode: String?,
     private val notionMessage: String?,
