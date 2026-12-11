@@ -6,139 +6,210 @@ on:
       - main
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-main
   cancel-in-progress: false
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  release:
-    name: Build and publish signed APK
+  version:
+    name: Check release version change
     runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.guard.outputs.should_release }}
+      name: ${{ steps.guard.outputs.name }}
+      code: ${{ steps.guard.outputs.code }}
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
-      - name: Check release version change
-        id: version_guard
+      - name: Compare version codes
+        id: guard
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
-          current_version_name="$(sed -nE 's/^val appVersionName = "([^"]+)"/\1/p' app/build.gradle.kts)"
-          current_version_code="$(sed -nE 's/^val appVersionCode = ([0-9]+)/\1/p' app/build.gradle.kts)"
-          test -n "$current_version_name"
-          test -n "$current_version_code"
+          version_name="$(sed -nE 's/^val appVersionName = "([^"]+)"$/\1/p' app/build.gradle.kts)"
+          version_code="$(sed -nE 's/^val appVersionCode = ([0-9]+)$/\1/p' app/build.gradle.kts)"
+          [[ "$version_name" =~ ^[0-9A-Za-z][0-9A-Za-z.+-]*$ ]]
+          [[ "$version_code" =~ ^[1-9][0-9]*$ ]]
 
-          before_sha="${{ github.event.before }}"
-          previous_version_code=""
-
-          if [ -n "$before_sha" ] && [ "$before_sha" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before_sha:app/build.gradle.kts" 2>/dev/null; then
-            previous_version_code="$(git show "$before_sha:app/build.gradle.kts" | sed -nE 's/^val appVersionCode = ([0-9]+)/\1/p')"
-          fi
-
-          if [ "$before_sha" = "0000000000000000000000000000000000000000" ]; then
+          should_release=false
+          if [[ "$BEFORE_SHA" == 0000000000000000000000000000000000000000 ]]; then
             should_release=true
-          elif [ -z "$previous_version_code" ]; then
-            should_release=false
-          elif [ "$current_version_code" -gt "$previous_version_code" ]; then
-            should_release=true
-          elif [ "$current_version_code" -eq "$previous_version_code" ]; then
-            should_release=false
-          else
-            echo "appVersionCode must be greater than the previous value: $previous_version_code -> $current_version_code" >&2
-            exit 1
+          elif git cat-file -e "$BEFORE_SHA:app/build.gradle.kts" 2>/dev/null; then
+            previous_code="$(git show "$BEFORE_SHA:app/build.gradle.kts" | sed -nE 's/^val appVersionCode = ([0-9]+)$/\1/p')"
+            if [[ -n "$previous_code" ]]; then
+              [[ "$previous_code" =~ ^[0-9]+$ ]]
+              if [ "$version_code" -lt "$previous_code" ]; then
+                echo "appVersionCode decreased from $previous_code to $version_code" >&2
+                exit 1
+              elif [ "$version_code" -gt "$previous_code" ]; then
+                should_release=true
+              fi
+            fi
           fi
+          echo "Release $version_name ($version_code): $should_release"
+          printf 'should_release=%s\nname=%s\ncode=%s\n' "$should_release" "$version_name" "$version_code" >> "$GITHUB_OUTPUT"
 
-          echo "current_version_name=$current_version_name" >> "$GITHUB_OUTPUT"
-          echo "current_version_code=$current_version_code" >> "$GITHUB_OUTPUT"
-          echo "should_release=$should_release" >> "$GITHUB_OUTPUT"
-          echo "Release versionCode changed: $previous_version_code -> $current_version_code ($should_release)"
+  build:
+    name: Build unsigned release APK
+    needs: version
+    if: needs.version.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.stage.outputs.sha256 }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - name: Set up JDK
-        if: steps.version_guard.outputs.should_release == 'true'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5.7.0
         with:
           distribution: temurin
           java-version: "17"
-          cache: gradle
 
-      - name: Restore upload keystore
-        if: steps.version_guard.outputs.should_release == 'true'
+      - name: Verify Gradle inputs and build unsigned APK
+        run: |
+          echo '55243ef57851f12b070ad14f7f5bb8302daceeebc5bce5ece5fa6edb23e1145c  gradle/wrapper/gradle-wrapper.jar' | sha256sum --check --strict
+          grep -Eq '^distributionSha256Sum=[a-f0-9]{64}$' gradle/wrapper/gradle-wrapper.properties
+          test -s gradle/verification-metadata.xml
+          java -jar gradle/wrapper/gradle-wrapper.jar --dependency-verification=strict -PciUnsignedRelease=true assembleRelease
+
+      - name: Stage unsigned APK
+        id: stage
+        env:
+          VERSION_NAME: ${{ needs.version.outputs.name }}
+          VERSION_CODE: ${{ needs.version.outputs.code }}
+        run: |
+          src="app/build/outputs/apk/release/sync-health-notion-v$VERSION_NAME-$VERSION_CODE-release.apk"
+          install -m 0644 "$src" "$RUNNER_TEMP/unsigned.apk"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/unsigned.apk" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload unsigned APK
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: unsigned-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/unsigned.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  sign:
+    name: Sign and verify APK
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: {}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      sha256: ${{ steps.sign.outputs.sha256 }}
+
+    steps:
+      - name: Check unsigned artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
+
+      - name: Download unsigned APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/incoming
+
+      - name: Check unsigned APK and align for signing
+        env:
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          [[ "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          cd "$RUNNER_TEMP/incoming" || exit 1
+          printf '%s  unsigned.apk\n' "$EXPECTED_SHA256" | sha256sum --check --strict
+          tools_dir="$(dirname "$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -n 1)")"
+          test -x "$tools_dir/apksigner"
+          "$tools_dir/zipalign" -P 16 -f 4 unsigned.apk "$RUNNER_TEMP/aligned.apk"
+          echo "APKSIGNER=$tools_dir/apksigner" >> "$GITHUB_ENV"
+
+      - name: Sign and verify with Android SDK
+        id: sign
         env:
           UPLOAD_KEYSTORE_BASE64: ${{ secrets.ANDROID_UPLOAD_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
         run: |
-          test -n "$UPLOAD_KEYSTORE_BASE64"
           umask 077
-          printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > upload-keystore.jks
-          test -s upload-keystore.jks
+          keystore="$(mktemp "$RUNNER_TEMP/keystore.XXXXXXXX")"
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$UPLOAD_KEYSTORE_BASE64" | base64 --decode > "$keystore"
+          unset UPLOAD_KEYSTORE_BASE64
+          "$APKSIGNER" sign --ks "$keystore" --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass env:STORE_PASSWORD --key-pass env:KEY_PASSWORD --v4-signing-enabled false \
+            --out "$RUNNER_TEMP/signed.apk" "$RUNNER_TEMP/aligned.apk"
+          rm -f -- "$keystore"
+          unset STORE_PASSWORD KEY_PASSWORD KEY_ALIAS
+          "$APKSIGNER" verify --verbose --print-certs "$RUNNER_TEMP/signed.apk"
+          echo "sha256=$(sha256sum "$RUNNER_TEMP/signed.apk" | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
 
-      - name: Make Gradle wrapper executable
-        if: steps.version_guard.outputs.should_release == 'true'
-        run: chmod +x gradlew
+      - name: Upload verified APK
+        id: upload
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed-release-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/signed.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
 
-      - name: Build signed release APK
-        if: steps.version_guard.outputs.should_release == 'true'
+  publish:
+    name: Publish verified APK
+    needs: [version, sign]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+
+    steps:
+      - name: Check signed artifact ID
         env:
-          ANDROID_RELEASE_STORE_FILE: upload-keystore.jks
-          ANDROID_RELEASE_STORE_PASSWORD: ${{ secrets.ANDROID_UPLOAD_STORE_PASSWORD }}
-          ANDROID_RELEASE_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
-          ANDROID_RELEASE_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
-        run: ./gradlew assembleRelease
+          ARTIFACT_ID: ${{ needs.sign.outputs.artifact_id }}
+        run: '[[ "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ ]]'
 
-      - name: Remove upload keystore
-        if: always() && steps.version_guard.outputs.should_release == 'true'
-        run: rm -f upload-keystore.jks
-
-      - name: Read release metadata
-        if: steps.version_guard.outputs.should_release == 'true'
-        id: metadata
-        run: |
-          version_name="$(sed -nE 's/^val appVersionName = "([^"]+)"/\1/p' app/build.gradle.kts)"
-          version_code="$(sed -nE 's/^val appVersionCode = ([0-9]+)/\1/p' app/build.gradle.kts)"
-          short_sha="$(git rev-parse --short HEAD)"
-          tag_name="v${version_name}-${version_code}"
-          apk_path="$(find app/build/outputs/apk/release -name '*.apk' -print -quit)"
-
-          test -n "$version_name"
-          test -n "$version_code"
-          test -n "$apk_path"
-
-          echo "version_name=$version_name" >> "$GITHUB_OUTPUT"
-          echo "version_code=$version_code" >> "$GITHUB_OUTPUT"
-          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
-          echo "tag_name=$tag_name" >> "$GITHUB_OUTPUT"
-          echo "apk_path=$apk_path" >> "$GITHUB_OUTPUT"
-
-      - name: Verify release APK signature
-        if: steps.version_guard.outputs.should_release == 'true'
-        env:
-          APK_PATH: ${{ steps.metadata.outputs.apk_path }}
-        run: |
-          apksigner_path="$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)"
-          test -n "$apksigner_path"
-          "$apksigner_path" verify --print-certs "$APK_PATH"
+      - name: Download verified APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.sign.outputs.artifact_id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/incoming
 
       - name: Create GitHub release
-        if: steps.version_guard.outputs.should_release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_NAME: ${{ steps.metadata.outputs.tag_name }}
-          VERSION_NAME: ${{ steps.metadata.outputs.version_name }}
-          SHORT_SHA: ${{ steps.metadata.outputs.short_sha }}
-          APK_PATH: ${{ steps.metadata.outputs.apk_path }}
+          EXPECTED_SHA256: ${{ needs.sign.outputs.sha256 }}
+          VERSION_NAME: ${{ needs.version.outputs.name }}
+          VERSION_CODE: ${{ needs.version.outputs.code }}
         run: |
-          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
-            gh release upload "$TAG_NAME" "$APK_PATH" --clobber
+          [[ "$EXPECTED_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          cd "$RUNNER_TEMP/incoming" || exit 1
+          printf '%s  signed.apk\n' "$EXPECTED_SHA256" | sha256sum --check --strict
+          tag="v$VERSION_NAME-$VERSION_CODE"
+          apk="$RUNNER_TEMP/sync-health-notion-$tag-release.apk"
+          mv signed.apk "$apk"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$apk" --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$TAG_NAME" "$APK_PATH" \
-              --target "$GITHUB_SHA" \
-              --title "sync-health-notion $VERSION_NAME ($SHORT_SHA)" \
+            gh release create "$tag" "$apk" --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" --title "sync-health-notion $VERSION_NAME (${GITHUB_SHA:0:7})" \
               --notes "Automated signed APK build from main commit $GITHUB_SHA."
           fi
-
-      - name: Skip release
-        if: steps.version_guard.outputs.should_release != 'true'
-        run: |
-          echo "appVersionCode is unchanged (${{ steps.version_guard.outputs.current_version_code }}); skipping signed APK release."

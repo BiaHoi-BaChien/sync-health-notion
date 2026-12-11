@@ -6,9 +6,10 @@ import java.util.Properties
 
 val appVersionName = "0.3.10"
 val appVersionCode = 134
+val ciUnsignedRelease = providers.gradleProperty("ciUnsignedRelease").orNull == "true"
 val releaseKeystorePropertiesFile = rootProject.file("keystore.properties")
 val releaseKeystoreProperties = Properties().apply {
-    if (releaseKeystorePropertiesFile.isFile) {
+    if (!ciUnsignedRelease && releaseKeystorePropertiesFile.isFile) {
         releaseKeystorePropertiesFile.inputStream().use(::load)
     }
 }
@@ -18,7 +19,7 @@ fun releaseSigningValue(environmentName: String, propertyName: String): String? 
         ?.takeIf { it.isNotBlank() }
         ?: releaseKeystoreProperties.getProperty(propertyName)?.takeIf { it.isNotBlank() }
 
-val releaseSigningValues = mapOf(
+val releaseSigningValues = if (ciUnsignedRelease) emptyMap() else mapOf(
     "storeFile" to releaseSigningValue("ANDROID_RELEASE_STORE_FILE", "storeFile"),
     "storePassword" to releaseSigningValue("ANDROID_RELEASE_STORE_PASSWORD", "storePassword"),
     "keyAlias" to releaseSigningValue("ANDROID_RELEASE_KEY_ALIAS", "keyAlias"),
@@ -34,7 +35,7 @@ val hasReleaseSigningConfig = configuredReleaseSigningValues.isNotEmpty()
 val releaseBuildRequested = gradle.startParameter.taskNames.any { taskName ->
     taskName.substringAfterLast(':').endsWith("Release", ignoreCase = true)
 }
-require(!releaseBuildRequested || hasReleaseSigningConfig) {
+require(!releaseBuildRequested || hasReleaseSigningConfig || ciUnsignedRelease) {
     "Release builds require the existing release keystore configuration."
 }
 
