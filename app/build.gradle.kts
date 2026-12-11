@@ -4,8 +4,8 @@ plugins {
 
 import java.util.Properties
 
-val appVersionName = "0.3.10"
-val appVersionCode = 134
+val appVersionName = "0.3.11"
+val appVersionCode = 135
 val ciUnsignedRelease = providers.gradleProperty("ciUnsignedRelease").orNull == "true"
 val releaseKeystorePropertiesFile = rootProject.file("keystore.properties")
 val releaseKeystoreProperties = Properties().apply {

@@ -194,12 +194,21 @@ The wrapper checks the Gradle distribution against its pinned SHA-256. Gradle ch
 
 Before every release, increment `appVersionCode` in `app/build.gradle.kts`. Update `appVersionName` when the user-visible version should change. Release tags and APK filenames include both values to remain unique and identifiable.
 
-Configure these repository secrets before using the workflow:
+Before merging a version bump, a repository administrator must configure the protected GitHub
+Environment named `android-release-signing`. Allow only the `main` branch to deploy, allow no tags,
+and require approval from eligible reviewers. The version bump makes the next push to `main`
+eligible for signing, so this protection must be in place before the bump is merged.
+
+Configure these environment secrets in `android-release-signing`:
 
 - `ANDROID_UPLOAD_KEYSTORE_BASE64`: Base64-encoded contents of `upload-keystore.jks`.
 - `ANDROID_UPLOAD_STORE_PASSWORD`: Upload keystore password.
 - `ANDROID_UPLOAD_KEY_ALIAS`: Upload key alias.
 - `ANDROID_UPLOAD_KEY_PASSWORD`: Upload key password.
+
+Remove these four names from repository secrets, and remove this repository's access to any
+organization secrets with the same names. Leaving a repository- or organization-scoped copy
+would allow another same-repository workflow to bypass the protected environment.
 
 To create `ANDROID_UPLOAD_KEYSTORE_BASE64` from PowerShell:
 

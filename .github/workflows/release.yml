@@ -112,6 +112,7 @@ jobs:
     name: Sign and verify APK
     needs: build
     runs-on: ubuntu-24.04
+    environment: android-release-signing
     permissions: {}
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
