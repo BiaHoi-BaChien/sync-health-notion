@@ -4972,6 +4972,7 @@ private val WEIGHT_SYNC_REQUIRED_PERMISSIONS = setOf(
 private val VITALS_WRITE_REQUIRED_PERMISSIONS = setOf(
     HealthPermission.getWritePermission(BloodPressureRecord::class),
     HealthPermission.getReadPermission(BloodPressureRecord::class),
+    HealthPermission.getReadPermission(HeartRateRecord::class),
     HealthPermission.getWritePermission(HeartRateRecord::class)
 )
 private val WEIGHT_WRITE_REQUIRED_PERMISSIONS = setOf(
