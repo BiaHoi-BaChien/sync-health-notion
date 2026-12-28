@@ -85,10 +85,8 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.BufferedReader
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
-import java.io.InputStreamReader
 import java.io.OutputStreamWriter
 import java.net.HttpURLConnection
 import java.net.URL
@@ -176,7 +174,6 @@ class MainActivity : ComponentActivity() {
     private var currentSyncJob: Job? = null
     private var latestDateRefreshJob: Job? = null
     private var syncDialog: Dialog? = null
-    private var syncDialogMessageText: TextView? = null
     private var messageDialog: Dialog? = null
     private var latestDateRefreshDialog: Dialog? = null
     private var autoSyncDetailsExpanded = false
@@ -318,7 +315,7 @@ class MainActivity : ComponentActivity() {
         settingsBackCallback.isEnabled = false
         modelSettingsJob?.cancel()
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        val config = currentConfig()
+        val config = loadSyncConfig(this)
         val palette = uiPalette()
         val density = resources.displayMetrics.density
         val padding = (18 * density).toInt()
@@ -369,8 +366,6 @@ class MainActivity : ComponentActivity() {
             title = "歩数",
             iconResId = R.drawable.ic_footsteps,
             direction = config.stepsDirection,
-            actionLabel = "すぐに同期",
-            actionDescription = "歩数をすぐに同期",
             action = { syncStepsToNotion() },
             notionAction = { openConfiguredNotionPage("歩数", config.stepsDataSourceId) },
         ).also { views ->
@@ -381,11 +376,7 @@ class MainActivity : ComponentActivity() {
             title = "バイタル",
             iconResId = R.drawable.ic_heart_pulse,
             direction = config.vitalsDirection,
-            actionLabel = "すぐに同期",
-            actionDescription = "バイタルをすぐに同期",
             action = { syncVitalsToNotion() },
-            secondaryActionDescription = "バイタルをHealth Connectに登録",
-            secondaryActionIconResId = R.drawable.ic_add,
             secondaryAction = { showManualVitalEntryDialog() },
             notionAction = { openConfiguredNotionPage("バイタル", config.vitalsDataSourceId) },
         ).also { views ->
@@ -396,11 +387,7 @@ class MainActivity : ComponentActivity() {
             title = "体重",
             iconResId = R.drawable.ic_weight,
             direction = config.weightDirection,
-            actionLabel = "すぐに同期",
-            actionDescription = "体重をすぐに同期",
             action = { syncWeightToNotion() },
-            secondaryActionDescription = "体重をHealth Connectに登録",
-            secondaryActionIconResId = R.drawable.ic_add,
             secondaryAction = { showManualWeightEntryDialog() },
             notionAction = { openConfiguredNotionPage("体重", config.weightDataSourceId) },
         ).also { views ->
@@ -413,20 +400,20 @@ class MainActivity : ComponentActivity() {
             actionDescription = "設定済みの歩数、バイタル、体重を手動同期",
             action = { syncAllToNotion() }
         ).also { section ->
-            section.addStaticRow("スケジュール", autoSyncLabel(loadAutoSyncTime()))
-            autoSyncResultText = section.addDateRow("最終結果", null)
+            section.addDateRow("スケジュール").text = autoSyncLabel(loadAutoSyncTime())
+            autoSyncResultText = section.addDateRow("最終結果")
             autoSyncDetailsContainer = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 visibility = if (autoSyncDetailsExpanded) View.VISIBLE else View.GONE
             }
             section.addView(autoSyncDetailsContainer)
-            autoSyncLastSuccessText = autoSyncDetailsContainer.addDateRow("最終成功", null)
-            autoSyncLastFailureText = autoSyncDetailsContainer.addDateRow("最終失敗", null)
-            autoSyncFailureReasonText = autoSyncDetailsContainer.addDateRow("失敗理由", null)
+            autoSyncLastSuccessText = autoSyncDetailsContainer.addDateRow("最終成功")
+            autoSyncLastFailureText = autoSyncDetailsContainer.addDateRow("最終失敗")
+            autoSyncFailureReasonText = autoSyncDetailsContainer.addDateRow("失敗理由")
             autoSyncClearFailureButton = autoSyncDetailsContainer.addAutoSyncFailureClearRow {
                 clearAutoSyncFailureDetails(this)
             }
-            autoSyncNextRunText = autoSyncDetailsContainer.addDateRow("次回予定", null)
+            autoSyncNextRunText = autoSyncDetailsContainer.addDateRow("次回予定")
             autoSyncDetailsToggleButton = section.addButton("") { toggleAutoSyncDetails() }.apply {
                 isAllCaps = false
                 gravity = Gravity.CENTER
@@ -538,7 +525,7 @@ class MainActivity : ComponentActivity() {
                 「システム」を選ぶと、スマホ本体のライト／ダーク設定に従います。
             """.trimIndent()
         )
-        uiModeSpinner = root.addUiModeSpinner()
+        uiModeSpinner = root.addSettingsSpinner(UiModePreference.entries.map { it.label })
         dataEntrySoundSpinner = root.addOperationSoundSetting(
             title = "データ追加完了音",
             description = "手動でのバイタル・体重登録が成功したときに再生する音を選択します。",
@@ -602,7 +589,7 @@ class MainActivity : ComponentActivity() {
                 保存後、指定時刻を目安にバックグラウンドで同期します。端末の省電力設定や通信状況により、開始時刻が前後する場合があります。利用するデータのHealth Connect権限も必要です。
             """.trimIndent()
         )
-        autoSyncSpinner = root.addAutoSyncSpinner()
+        autoSyncSpinner = root.addSettingsSpinner(autoSyncChoices().map { it.label })
         root.addSectionTitle(
             title = "Health Connect",
             helpText = """
@@ -819,14 +806,9 @@ class MainActivity : ComponentActivity() {
         title: String,
         iconResId: Int,
         direction: SyncDirection,
-        actionLabel: String? = null,
-        actionDescription: String? = null,
-        actionIconResId: Int? = null,
-        action: (() -> Unit)? = null,
-        secondaryActionDescription: String? = null,
-        secondaryActionIconResId: Int? = null,
+        action: () -> Unit,
+        notionAction: () -> Unit,
         secondaryAction: (() -> Unit)? = null,
-        notionAction: (() -> Unit)? = null
     ): SyncStatusCardViews {
         val density = resources.displayMetrics.density
         val palette = uiPalette()
@@ -863,13 +845,11 @@ class MainActivity : ComponentActivity() {
             typeface = Typeface.DEFAULT_BOLD
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
-        if (secondaryActionDescription != null && secondaryActionIconResId != null && secondaryAction != null) {
-            header.addView(createCardIconButton(secondaryActionDescription, secondaryActionIconResId, secondaryAction))
+        if (secondaryAction != null) {
+            header.addView(createCardIconButton("${title}をHealth Connectに登録", R.drawable.ic_add, secondaryAction))
         }
-        if (actionLabel != null && actionDescription != null && action != null && enabled) {
-            header.addView(createCardTextButton(actionLabel, actionDescription, action))
-        } else if (actionDescription != null && actionIconResId != null && action != null) {
-            header.addView(createCardIconButton(actionDescription, actionIconResId, action))
+        if (enabled) {
+            header.addView(createCardTextButton("すぐに同期", "${title}をすぐに同期", action))
         }
         card.addView(header)
 
@@ -944,8 +924,8 @@ class MainActivity : ComponentActivity() {
     private fun LinearLayout.addEndpoint(
         label: String,
         iconResId: Int,
-        actionDescription: String? = null,
-        action: (() -> Unit)? = null
+        actionDescription: String?,
+        action: (() -> Unit)?
     ): TextView {
         val density = resources.displayMetrics.density
         val palette = uiPalette()
@@ -1146,11 +1126,7 @@ class MainActivity : ComponentActivity() {
         return UpdateNoticeViews(card, message, button)
     }
 
-    private fun LinearLayout.addStaticRow(label: String, valueText: String) {
-        addDateRow(label, null).text = valueText
-    }
-
-    private fun LinearLayout.addDateRow(label: String, role: String?): TextView {
+    private fun LinearLayout.addDateRow(label: String): TextView {
         val density = resources.displayMetrics.density
         val palette = uiPalette()
         val row = LinearLayout(context).apply {
@@ -1159,7 +1135,7 @@ class MainActivity : ComponentActivity() {
             setPadding(0, (14 * density).toInt(), 0, 0)
         }
         row.addView(TextView(context).apply {
-            text = role?.let { "$label（$it）" } ?: label
+            text = label
             textSize = 14f
             setTextColor(palette.mutedText)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -1454,19 +1430,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun LinearLayout.addAutoSyncSpinner(): Spinner {
-        val choices = autoSyncChoices()
-        val spinner = createSettingsSpinner(choices.map { it.label }, 6, 8)
-        addView(spinner)
-        return spinner
-    }
-
-    private fun LinearLayout.addUiModeSpinner(): Spinner {
-        val spinner = createSettingsSpinner(UiModePreference.entries.map { it.label }, 6, 8)
-        addView(spinner)
-        return spinner
-    }
-
     private fun LinearLayout.addOperationSoundSetting(
         title: String,
         description: String,
@@ -1480,7 +1443,7 @@ class MainActivity : ComponentActivity() {
                 実際の音量はスマホ本体の通知音設定に従います。
             """.trimIndent()
         )
-        return addOperationSoundSpinner(choices).also { spinner ->
+        return addSettingsSpinner(choices.map { it.label }).also { spinner ->
             addButton("試聴") {
                 val preference = choices[spinner.selectedItemPosition]
                 val message = when {
@@ -1493,22 +1456,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun LinearLayout.addOperationSoundSpinner(choices: List<OperationSoundPreference>): Spinner {
-        val spinner = createSettingsSpinner(choices.map { it.label }, 6, 8)
-        addView(spinner)
-        return spinner
-    }
+    private fun LinearLayout.addSyncDirectionSpinner(): Spinner =
+        addSettingsSpinner(SyncDirection.entries.map { it.label }, topMarginDp = 10, bottomMarginDp = 4)
 
-    private fun LinearLayout.addSyncDirectionSpinner(): Spinner {
-        return createSettingsSpinner(SyncDirection.entries.map { it.label }, 10, 4).apply {
-            this@addSyncDirectionSpinner.addView(this)
-        }
-    }
-
-    private fun createSettingsSpinner(labels: List<String>, topMarginDp: Int, bottomMarginDp: Int): Spinner {
+    private fun LinearLayout.addSettingsSpinner(
+        labels: List<String>,
+        topMarginDp: Int = 6,
+        bottomMarginDp: Int = 8
+    ): Spinner {
         val density = resources.displayMetrics.density
         val palette = uiPalette()
-        return Spinner(this).apply {
+        val spinner = Spinner(context).apply {
             adapter = object : ArrayAdapter<String>(
                 context,
                 android.R.layout.simple_spinner_item,
@@ -1540,6 +1498,8 @@ class MainActivity : ComponentActivity() {
                 bottomMargin = (bottomMarginDp * density).toInt()
             }
         }
+        addView(spinner)
+        return spinner
     }
 
     private fun loadSettings() {
@@ -1687,27 +1647,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun currentConfig(): SyncConfig {
-        val prefs = getSharedPreferences("notion", Context.MODE_PRIVATE)
-        return SyncConfig(
-            token = SecureSettingsStore.loadToken(prefs),
-            stepsDataSourceId = prefs.getString("stepsDataSource", prefs.getString("dataSource", "")) ?: "",
-            stepsDateProperty = prefs.getString("stepsDateProperty", prefs.getString("dateProperty", "日付")) ?: "日付",
-            stepsProperty = prefs.getString("stepsProperty", "歩数") ?: "歩数",
-            vitalsDataSourceId = prefs.getString("vitalsDataSource", "") ?: "",
-            vitalsMeasuredAtProperty = prefs.getString("vitalsMeasuredAtProperty", "日付") ?: "日付",
-            systolicProperty = prefs.getString("systolicProperty", "収縮期") ?: "収縮期",
-            diastolicProperty = prefs.getString("diastolicProperty", "拡張期") ?: "拡張期",
-            heartRateProperty = prefs.getString("heartRateProperty", "脈拍") ?: "脈拍",
-            weightDataSourceId = prefs.getString("weightDataSource", "") ?: "",
-            weightMeasuredAtProperty = prefs.getString("weightMeasuredAtProperty", "日付") ?: "日付",
-            weightProperty = prefs.getString("weightProperty", "体重") ?: "体重",
-            stepsDirection = SyncDirection.from(prefs.getString(STEPS_DIRECTION_KEY, null)),
-            vitalsDirection = SyncDirection.from(prefs.getString(VITALS_DIRECTION_KEY, null)),
-            weightDirection = SyncDirection.from(prefs.getString(WEIGHT_DIRECTION_KEY, null))
-        )
-    }
-
     private fun loadAutoSyncTime(): String {
         return getSharedPreferences("notion", Context.MODE_PRIVATE)
             .getString(AUTO_SYNC_TIME_KEY, AUTO_SYNC_OFF) ?: AUTO_SYNC_OFF
@@ -1746,7 +1685,7 @@ class MainActivity : ComponentActivity() {
         if (latestDateRefreshJob?.isActive == true) {
             return
         }
-        val config = currentConfig()
+        val config = loadSyncConfig(this)
         latestDateRefreshJob = CoroutineScope(Dispatchers.Main).launch {
             try {
                 if (showProgress) {
@@ -1767,7 +1706,7 @@ class MainActivity : ComponentActivity() {
                 } else {
                     val granted = client.permissionController.getGrantedPermissions()
                     if (granted.contains(HealthPermission.getReadPermission(StepsRecord::class))) {
-                        stepsPhoneDateText.text = displayDateTime(readLatestStepsTime(client, recentRecordTimeRange()))
+                        stepsPhoneDateText.text = displayDateTime(readLatestStepsTime(client))
                     } else {
                         stepsPhoneDateText.text = "権限未許可"
                     }
@@ -1894,7 +1833,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncStepsToNotion() {
-        val config = currentConfig()
+        val config = loadSyncConfig(this)
         if (config.stepsDirection == SyncDirection.DISABLED) {
             setStatusMessage("歩数は「同期しない」に設定されています。", floating = true)
             return
@@ -1915,70 +1854,8 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun syncStepsToNotionDebug() {
-        val config = currentConfig()
-        if (!config.hasStepsSettings()) {
-            setStatusMessage("歩数データのNotion設定を入力してください。", floating = true)
-            return
-        }
-        if (currentSyncJob?.isActive == true) {
-            return
-        }
-
-        val syncMessage = "歩数データをデバッグ同期中..."
-        setStatusMessage(syncMessage)
-        showSyncDialog(syncMessage)
-        currentSyncJob = CoroutineScope(Dispatchers.Main).launch {
-            var synced = 0
-            try {
-                val client = checkedHealthClient() ?: return@launch
-                val notion = withContext(Dispatchers.IO) { NotionClient(config) }
-                val existingPages = withContext(Dispatchers.IO) {
-                    notion.readStepPagesByDate(DEFAULT_LOOKBACK_DAYS).toMutableMap()
-                }
-                val measurements = withContext(Dispatchers.IO) {
-                    readDailyStepDebugMeasurements(client)
-                }
-                if (measurements.isEmpty()) {
-                    setStatusMessage("同期対象の歩数データはありません。", floating = true)
-                    return@launch
-                }
-
-                for ((index, debugMeasurement) in measurements.withIndex()) {
-                    coroutineContext.ensureActive()
-                    val result = withContext(Dispatchers.IO) {
-                        syncOneDebugStepDay(notion, existingPages, debugMeasurement)
-                    }
-                    if (result.synced) {
-                        synced++
-                    }
-                    dismissSyncDialog()
-                    setStatusMessage("${result.measurement.date} の歩数データを確認中...")
-                    val shouldContinue = showStepDebugDialog(result)
-                    if (!shouldContinue) {
-                        setStatusMessage("歩数データのデバッグ同期を終了しました。同期済み: ${synced}件", floating = true)
-                        return@launch
-                    }
-                    if (index < measurements.lastIndex) {
-                        showSyncDialog("次の日の歩数データをデバッグ同期中...")
-                    }
-                }
-
-                setStatusMessage("歩数データのデバッグ同期が完了しました。同期済み: ${synced}件", floating = true)
-                refreshLatestDates()
-            } catch (_: CancellationException) {
-                setStatusMessage("同期を中止しました。", floating = true)
-            } catch (e: Exception) {
-                setStatusMessage("歩数データのデバッグ同期に失敗しました: ${safeErrorMessage(e)}", floating = true)
-            } finally {
-                currentSyncJob = null
-                dismissSyncDialog()
-            }
-        }
-    }
-
     private fun syncVitalsToNotion() {
-        val config = currentConfig()
+        val config = loadSyncConfig(this)
         if (config.vitalsDirection == SyncDirection.DISABLED) {
             setStatusMessage("バイタルは「同期しない」に設定されています。", floating = true)
             return
@@ -2000,7 +1877,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncWeightToNotion() {
-        val config = currentConfig()
+        val config = loadSyncConfig(this)
         if (config.weightDirection == SyncDirection.DISABLED) {
             setStatusMessage("体重は「同期しない」に設定されています。", floating = true)
             return
@@ -2218,9 +2095,7 @@ class MainActivity : ComponentActivity() {
         }
 
         activeVitalDraft = draft
-        lateinit var systolicInput: EditText
-        lateinit var diastolicInput: EditText
-        lateinit var heartRateInput: EditText
+        lateinit var inputs: ManualVitalVoiceInputs
         manualVitalEntryDialog = showManualEntryDialog(
             title = "バイタルをHealth Connectに登録",
             description = draft.measuredAt?.let { "測定日時: ${displayDateTime(it)}（再試行でも保持します）" }
@@ -2228,34 +2103,29 @@ class MainActivity : ComponentActivity() {
             voiceDescription = "音声でバイタルを入力",
             onImageInput = ::startVitalImageInput,
             content = { micButton ->
+                val feedback = draft.feedback()
                 vitalEntryFeedbackText = TextView(this@MainActivity).also {
-                    it.text = draft.feedback()
+                    it.text = feedback
                     it.textSize = 15f
                     it.setTextColor(Color.parseColor("#FFCC80"))
                     it.accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-                    it.visibility = if (draft.feedback().isNullOrEmpty()) View.GONE else View.VISIBLE
+                    it.visibility = if (feedback.isNullOrEmpty()) View.GONE else View.VISIBLE
                     addView(it)
                 }
-                systolicInput = addNumberInput("最高血圧")
-                diastolicInput = addNumberInput("最低血圧")
-                heartRateInput = addNumberInput("脈拍")
-                manualVitalVoiceInputs = ManualVitalVoiceInputs(systolicInput, diastolicInput, heartRateInput)
-                systolicInput.setText(draft.values.getOrNull(0).orEmpty())
-                diastolicInput.setText(draft.values.getOrNull(1).orEmpty())
-                heartRateInput.setText(draft.values.getOrNull(2).orEmpty())
-                micButton.setOnClickListener {
-                    startManualVitalVoiceInput(
-                        ManualVitalVoiceInputs(
-                            systolic = systolicInput,
-                            diastolic = diastolicInput,
-                            heartRate = heartRateInput
-                        )
-                    )
-                }
+                inputs = ManualVitalVoiceInputs(
+                    systolic = addNumberInput("最高血圧"),
+                    diastolic = addNumberInput("最低血圧"),
+                    heartRate = addNumberInput("脈拍")
+                )
+                manualVitalVoiceInputs = inputs
+                inputs.systolic.setText(draft.values.getOrNull(0).orEmpty())
+                inputs.diastolic.setText(draft.values.getOrNull(1).orEmpty())
+                inputs.heartRate.setText(draft.values.getOrNull(2).orEmpty())
+                micButton.setOnClickListener { startManualVitalVoiceInput(inputs) }
             },
             onRegister = { registerManualVitalInputs() },
             onDismiss = {
-                if (manualVitalVoiceInputs?.systolic === systolicInput) {
+                if (manualVitalVoiceInputs === inputs) {
                     manualVitalEntryDialog = null
                     manualVitalVoiceInputs = null
                     activeVitalDraft = null
@@ -2479,7 +2349,6 @@ class MainActivity : ComponentActivity() {
         return extractSpokenNumberTokens(text)
             .mapNotNull { it.toDoubleOrNull() }
             .filter { it > 0 }
-            .toList()
     }
 
     private fun extractSpokenNumberTokens(text: String): List<String> {
@@ -2660,7 +2529,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun syncAllToNotion() {
-        val config = currentConfig()
+        val config = loadSyncConfig(this)
         if (!config.hasAnySettings()) {
             setStatusMessage("歩数、バイタル、体重のいずれかのNotion設定を入力してください。", floating = true)
             return
@@ -2771,8 +2640,6 @@ class MainActivity : ComponentActivity() {
             setTextColor(palette.primaryText)
             typeface = Typeface.DEFAULT_BOLD
         }
-        syncDialogMessageText = dialogMessage
-
         val panel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(
@@ -2822,7 +2689,7 @@ class MainActivity : ComponentActivity() {
             }
             setOnClickListener {
                 isEnabled = false
-                syncDialogMessageText?.text = "同期を中止しています..."
+                dialogMessage.text = "同期を中止しています..."
                 currentSyncJob?.cancel()
             }
         })
@@ -2969,170 +2836,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun showStepDebugDialog(result: StepDebugSyncResult): Boolean =
-        suspendCancellableCoroutine { continuation ->
-            messageDialog?.dismiss()
-
-            val density = resources.displayMetrics.density
-            val palette = uiPalette()
-            lateinit var dialog: Dialog
-            val panel = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(
-                    (20 * density).toInt(),
-                    (20 * density).toInt(),
-                    (20 * density).toInt(),
-                    (18 * density).toInt()
-                )
-                background = GradientDrawable().apply {
-                    cornerRadius = 14 * density
-                    setColor(palette.dialogBackground)
-                    setStroke((1 * density).toInt(), palette.accent)
-                }
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    Gravity.CENTER
-                ).apply {
-                    leftMargin = (24 * density).toInt()
-                    rightMargin = (24 * density).toInt()
-                    topMargin = (42 * density).toInt()
-                    bottomMargin = (42 * density).toInt()
-                }
-            }
-            panel.addView(TextView(this).apply {
-                text = "歩数データ同期デバッグ"
-                textSize = 20f
-                setTextColor(palette.primaryText)
-                typeface = Typeface.DEFAULT_BOLD
-            })
-            panel.addView(ScrollView(this).apply {
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    0,
-                    1f
-                ).apply {
-                    topMargin = (14 * density).toInt()
-                    bottomMargin = (16 * density).toInt()
-                }
-                addView(LinearLayout(this@MainActivity).apply {
-                    orientation = LinearLayout.VERTICAL
-                    addView(TextView(this@MainActivity).apply {
-                        text = result.toDebugSummaryText()
-                        textSize = 15f
-                        setTextColor(palette.secondaryText)
-                        setLineSpacing(0f, 1.12f)
-                    })
-                    val detailsText = TextView(this@MainActivity).apply {
-                        text = result.toDebugDetailsText()
-                        textSize = 15f
-                        setTextColor(palette.secondaryText)
-                        setLineSpacing(0f, 1.12f)
-                        visibility = View.GONE
-                    }
-                    addView(Button(this@MainActivity).apply {
-                        text = ""
-                        contentDescription = "詳細を表示"
-                        setCompoundDrawablesWithIntrinsicBounds(0, R.drawable.ic_expand_window_down, 0, 0)
-                        compoundDrawableTintList = android.content.res.ColorStateList.valueOf(palette.secondaryText)
-                        background = GradientDrawable().apply {
-                            cornerRadius = 10 * density
-                            setColor(palette.secondaryButtonBackground)
-                        }
-                        layoutParams = LinearLayout.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            (44 * density).toInt()
-                        ).apply {
-                            topMargin = (12 * density).toInt()
-                            bottomMargin = (12 * density).toInt()
-                        }
-                        setOnClickListener {
-                            val isShowingDetails = detailsText.visibility == View.VISIBLE
-                            detailsText.visibility = if (isShowingDetails) View.GONE else View.VISIBLE
-                            contentDescription = if (isShowingDetails) "詳細を表示" else "詳細を閉じる"
-                            setCompoundDrawablesWithIntrinsicBounds(
-                                0,
-                                if (isShowingDetails) R.drawable.ic_expand_window_down else R.drawable.ic_collapse_window_up,
-                                0,
-                                0
-                            )
-                        }
-                    })
-                    addView(detailsText)
-                })
-            })
-
-            val buttons = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-            }
-            buttons.addView(Button(this).apply {
-                text = "終了"
-                setTextColor(palette.secondaryText)
-                background = GradientDrawable().apply {
-                    cornerRadius = 10 * density
-                    setColor(palette.secondaryButtonBackground)
-                    setStroke((1 * density).toInt(), palette.border)
-                }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    rightMargin = (8 * density).toInt()
-                }
-                setOnClickListener {
-                    if (continuation.isActive) {
-                        continuation.resume(false)
-                    }
-                    dialog.dismiss()
-                }
-            })
-            buttons.addView(Button(this).apply {
-                text = "再開"
-                typeface = Typeface.DEFAULT_BOLD
-                setTextColor(palette.onAccent)
-                background = GradientDrawable().apply {
-                    cornerRadius = 10 * density
-                    setColor(palette.accent)
-                }
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    leftMargin = (8 * density).toInt()
-                }
-                setOnClickListener {
-                    if (continuation.isActive) {
-                        continuation.resume(true)
-                    }
-                    dialog.dismiss()
-                }
-            })
-            panel.addView(buttons)
-
-            dialog = Dialog(this).apply {
-                requestWindowFeature(Window.FEATURE_NO_TITLE)
-                setCancelable(false)
-                setCanceledOnTouchOutside(false)
-                setContentView(FrameLayout(this@MainActivity).apply {
-                    addView(panel)
-                })
-                window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-                window?.setDimAmount(0.64f)
-                setOnDismissListener {
-                    if (messageDialog === this) {
-                        messageDialog = null
-                    }
-                }
-                show()
-                window?.setLayout(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-            }
-            messageDialog = dialog
-            continuation.invokeOnCancellation {
-                dialog.dismiss()
-                if (messageDialog === dialog) {
-                    messageDialog = null
-                }
-            }
-        }
-
     private suspend fun showInputConfirmationDialog(
         title: String,
         valueSummary: String,
@@ -3274,61 +2977,9 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun StepDebugSyncResult.toDebugSummaryText(): String {
-        return listOf(
-            "対象日: ${measurement.date}",
-            "Notion同期結果: ${operation.label}",
-            "Notionへ送信した合計歩数: ${measurement.steps}歩",
-            "Notionへ保存した測定日時: ${displayDateTime(measurement.recordedAt)}",
-            "GoogleHealth明細: ${details.size}件"
-        ).joinToString(separator = "\n")
-    }
-
-    private fun StepDebugSyncResult.toDebugDetailsText(): String {
-        val rawTotal = details.sumOf { it.steps }
-        val lines = mutableListOf<String>()
-        lines.add("集計対象origin: すべて")
-        lines.add("GoogleHealth明細の合計歩数: ${rawTotal}歩")
-        if (rawTotal != measurement.steps) {
-            lines.add("差分: ${measurement.steps - rawTotal}歩")
-        }
-        lines.add("")
-        lines.add("dataOrigin.packageName別合計:")
-        details
-            .groupBy { it.dataOriginPackageName }
-            .mapValues { (_, records) -> records.sumOf { it.steps } }
-            .toSortedMap()
-            .forEach { (packageName, steps) ->
-                lines.add("- $packageName: ${steps}歩")
-            }
-        lines.add("")
-        lines.add("recordingMethod別合計:")
-        details
-            .groupBy { it.recordingMethod }
-            .mapValues { (_, records) -> records.sumOf { it.steps } }
-            .toSortedMap()
-            .forEach { (recordingMethod, steps) ->
-                lines.add("- ${recordingMethod.label}: ${steps}歩")
-            }
-        lines.add("")
-        if (details.isEmpty()) {
-            lines.add("明細レコードは取得できませんでした。Health Connectの日次集計APIの合計値をNotionへ送信しています。")
-        } else {
-            details.forEachIndexed { index, detail ->
-                lines.add(
-                    "${index + 1}. ${displayDateTime(detail.startTime)} - ${displayDateTime(detail.endTime)} / ${detail.steps}歩 / ${detail.dataOriginPackageName} / ${detail.recordingMethod.label}"
-                )
-            }
-        }
-        lines.add("")
-        lines.add("再開を押すと次の日の同期に進みます。")
-        return lines.joinToString(separator = "\n")
-    }
-
     private fun dismissSyncDialog() {
         syncDialog?.dismiss()
         syncDialog = null
-        syncDialogMessageText = null
     }
 
     private fun dismissLatestDateRefreshDialog() {
@@ -3386,108 +3037,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun syncOneDebugStepDay(
-        notion: NotionClient,
-        existingPages: MutableMap<LocalDate, NotionStepPage>,
-        debugMeasurement: DailyStepDebugMeasurement
-    ): StepDebugSyncResult {
-        val steps = debugMeasurement.measurement
-        val existingPage = existingPages[steps.date]
-        val existingMeasurement = existingPage?.toMeasurement(steps.date)
-        val operation = if (existingPage == null) {
-            notion.createStepPage(steps)
-            existingPages[steps.date] = NotionStepPage(
-                id = "",
-                recordedAt = steps.recordedAt,
-                steps = steps.steps
-            )
-            StepDebugOperation.CREATED
-        } else if (existingMeasurement == null || !steps.hasSameStepData(existingMeasurement)) {
-            notion.updateStepPage(existingPage.id, steps)
-            existingPages[steps.date] = existingPage.copy(
-                recordedAt = steps.recordedAt,
-                steps = steps.steps
-            )
-            StepDebugOperation.UPDATED
-        } else {
-            StepDebugOperation.SKIPPED
-        }
-
-        return StepDebugSyncResult(
-            measurement = steps,
-            details = debugMeasurement.details,
-            operation = operation
-        )
-    }
-
-    private suspend fun readDailyStepDebugMeasurements(client: HealthConnectClient): List<DailyStepDebugMeasurement> {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        val startDate = today.minusDays(DEFAULT_LOOKBACK_DAYS)
-        val endDate = today.plusDays(1)
-        val timeRange = TimeRangeFilter.between(
-            startDate.atStartOfDay(zone).toInstant(),
-            endDate.atStartOfDay(zone).toInstant()
-        )
-        val aggregateTimeRange = TimeRangeFilter.between(
-            startDate.atStartOfDay(),
-            endDate.atStartOfDay()
-        )
-
-        val detailsByDate = client.readRecords(
-            ReadRecordsRequest(
-                recordType = StepsRecord::class,
-                timeRangeFilter = timeRange,
-                ascendingOrder = true,
-                pageSize = 5000
-            )
-        ).records
-            .filter { it.count > 0L }
-            .groupBy { it.endTime.atZone(zone).toLocalDate() }
-            .mapValues { (_, records) ->
-                records.map {
-                    StepRecordDetail(
-                        startTime = it.startTime,
-                        endTime = it.endTime,
-                        steps = it.count,
-                        dataOriginPackageName = it.metadata.dataOrigin.packageName,
-                        recordingMethod = it.metadata.recordingMethod
-                    )
-                }
-            }
-
-        val aggregatedByDay = client.aggregateGroupByPeriod(
-            AggregateGroupByPeriodRequest(
-                metrics = setOf(StepsRecord.COUNT_TOTAL),
-                timeRangeFilter = aggregateTimeRange,
-                timeRangeSlicer = Period.ofDays(1)
-            )
-        )
-
-        return aggregatedByDay.mapNotNull { bucket ->
-            val steps = bucket.result[StepsRecord.COUNT_TOTAL] ?: return@mapNotNull null
-            if (steps <= 0L) {
-                return@mapNotNull null
-            }
-            val date = bucket.startTime.atZone(zone).toLocalDate()
-            val details = detailsByDate[date].orEmpty()
-            val recordedAt = details.maxOfOrNull { it.endTime } ?: bucket.endTime.atZone(zone).toInstant()
-            DailyStepDebugMeasurement(
-                measurement = DailyStepMeasurement(
-                    date = date,
-                    recordedAt = recordedAt,
-                    steps = steps
-                ),
-                details = details
-            )
-        }.sortedBy { it.measurement.date }
-    }
-
-    private suspend fun readLatestStepsTime(client: HealthConnectClient, timeRange: TimeRangeFilter): Instant? {
+    private suspend fun readLatestStepsTime(client: HealthConnectClient): Instant? {
         return client.readRecords(
             ReadRecordsRequest(
                 recordType = StepsRecord::class,
-                timeRangeFilter = timeRange,
+                timeRangeFilter = recentTimeRange(),
                 ascendingOrder = false,
                 pageSize = 1
             )
@@ -3509,7 +3063,7 @@ class MainActivity : ComponentActivity() {
         return client.readRecords(
             ReadRecordsRequest(
                 recordType = BloodPressureRecord::class,
-                timeRangeFilter = recentRecordTimeRange(),
+                timeRangeFilter = recentTimeRange(),
                 ascendingOrder = false,
                 pageSize = 1
             )
@@ -3520,7 +3074,7 @@ class MainActivity : ComponentActivity() {
         return client.readRecords(
             ReadRecordsRequest(
                 recordType = HeartRateRecord::class,
-                timeRangeFilter = recentRecordTimeRange(),
+                timeRangeFilter = recentTimeRange(),
                 ascendingOrder = false,
                 pageSize = 1
             )
@@ -3531,28 +3085,11 @@ class MainActivity : ComponentActivity() {
         return client.readRecords(
             ReadRecordsRequest(
                 recordType = WeightRecord::class,
-                timeRangeFilter = recentRecordTimeRange(),
+                timeRangeFilter = recentTimeRange(),
                 ascendingOrder = false,
                 pageSize = 1
             )
         ).records.firstOrNull()?.time
-    }
-
-    private fun recordTimeRangeForDate(date: LocalDate): TimeRangeFilter {
-        val zone = ZoneId.systemDefault()
-        return TimeRangeFilter.between(
-            date.atStartOfDay(zone).toInstant(),
-            date.plusDays(1).atStartOfDay(zone).toInstant()
-        )
-    }
-
-    private fun recentRecordTimeRange(): TimeRangeFilter {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        return TimeRangeFilter.between(
-            today.minusDays(DEFAULT_LOOKBACK_DAYS).atStartOfDay(zone).toInstant(),
-            today.plusDays(1).atStartOfDay(zone).toInstant()
-        )
     }
 
     private fun displayDateTime(timestamp: Instant?): String {
@@ -3607,16 +3144,16 @@ class MainActivity : ComponentActivity() {
     private fun refreshLatestReleaseNotice(views: UpdateNoticeViews) {
         CoroutineScope(Dispatchers.Main).launch {
             val currentVersion = appVersionName().toSemanticVersion() ?: return@launch
-            val release = withContext(Dispatchers.IO) {
+            val latestVersion = withContext(Dispatchers.IO) {
                 runCatching { GitHubReleaseClient.latestRelease() }
                     .onFailure { Log.w(UPDATE_NOTICE_TAG, "Failed to check latest GitHub release.", it) }
                     .getOrNull()
             } ?: return@launch
-            if (release.version <= currentVersion) {
+            if (latestVersion <= currentVersion) {
                 return@launch
             }
 
-            views.message.text = "現在のバージョンは ${currentVersion.label} です。${release.version.label} が公開されています。"
+            views.message.text = "現在のバージョンは ${currentVersion.label} です。${latestVersion.label} が公開されています。"
             views.downloadButton.setOnClickListener { openUrl(GITHUB_RELEASES_PAGE_URL, "ダウンロードページを開けませんでした。") }
             views.card.visibility = View.VISIBLE
         }
@@ -3637,7 +3174,8 @@ class MainActivity : ComponentActivity() {
         CoroutineScope(Dispatchers.Main).launch {
             val result = withContext(Dispatchers.IO) {
                 runCatching {
-                    notionDatabaseUrl(NotionClient(currentConfig()).retrieveDataSourceDatabaseId(normalizedDataSourceId))
+                    val notion = NotionClient(loadSyncConfig(this@MainActivity))
+                    notionDatabaseUrl(notion.retrieveDataSourceDatabaseId(normalizedDataSourceId))
                 }
             }
             result
@@ -3925,13 +3463,11 @@ private data class AutoSyncRunStatus(
     val resultLabel: String,
     val lastSuccessAtMillis: Long,
     val lastFailureAtMillis: Long,
-    val failureReason: String,
-    val resultDetails: String
+    val failureReason: String
 ) {
     fun topResultLabel(): String =
         when (resultLabel) {
-            "成功" -> "成功"
-            "未実行" -> resultLabel
+            "成功", "未実行" -> resultLabel
             else -> "失敗"
         }
 }
@@ -3945,7 +3481,8 @@ private fun autoSyncChoices(): List<AutoSyncChoice> {
 }
 
 private fun autoSyncLabel(value: String): String {
-    return autoSyncChoices().firstOrNull { it.value == value }?.label ?: autoSyncChoices().first().label
+    val choices = autoSyncChoices()
+    return choices.firstOrNull { it.value == value }?.label ?: choices.first().label
 }
 
 private fun loadAutoSyncStatus(context: Context): AutoSyncRunStatus {
@@ -3954,8 +3491,7 @@ private fun loadAutoSyncStatus(context: Context): AutoSyncRunStatus {
         resultLabel = prefs.getString(AUTO_SYNC_RESULT_KEY, "未実行") ?: "未実行",
         lastSuccessAtMillis = prefs.getLong(AUTO_SYNC_LAST_SUCCESS_AT_KEY, 0L),
         lastFailureAtMillis = prefs.getLong(AUTO_SYNC_LAST_FAILURE_AT_KEY, 0L),
-        failureReason = prefs.getString(AUTO_SYNC_FAILURE_REASON_KEY, "") ?: "",
-        resultDetails = prefs.getString(AUTO_SYNC_RESULT_DETAILS_KEY, "") ?: ""
+        failureReason = prefs.getString(AUTO_SYNC_FAILURE_REASON_KEY, "") ?: ""
     )
 }
 
@@ -3970,10 +3506,10 @@ private fun recordAutoSyncSuccess(context: Context, result: SyncResultCounts) {
         .apply()
 }
 
-private fun recordAutoSyncFailure(context: Context, resultLabel: String, reason: String) {
+private fun recordAutoSyncFailure(context: Context, reason: String) {
     context.getSharedPreferences("notion", Context.MODE_PRIVATE)
         .edit()
-        .putString(AUTO_SYNC_RESULT_KEY, resultLabel)
+        .putString(AUTO_SYNC_RESULT_KEY, "失敗")
         .remove(AUTO_SYNC_RESULT_DETAILS_KEY)
         .putLong(AUTO_SYNC_LAST_FAILURE_AT_KEY, System.currentTimeMillis())
         .putString(AUTO_SYNC_FAILURE_REASON_KEY, reason.take(200))
@@ -4106,7 +3642,7 @@ class AutoSyncWorker(
 
         val config = loadSyncConfig(applicationContext)
         if (!config.hasAnySettings()) {
-            recordAutoSyncFailure(applicationContext, "失敗", "Notion同期設定が未完了です")
+            recordAutoSyncFailure(applicationContext, "Notion同期設定が未完了です")
             scheduleNextAutoSync(applicationContext)
             return Result.success()
         }
@@ -4119,7 +3655,7 @@ class AutoSyncWorker(
         if (!granted.containsAll(requiredPermissions)) {
             val targets = healthPermissionTargets(requiredPermissions - granted).joinToString("・")
             val detail = targets.takeIf { it.isNotBlank() }?.let { "${it}の" }.orEmpty()
-            recordAutoSyncFailure(applicationContext, "失敗", "Health Connectの${detail}自動同期権限が不足しています")
+            recordAutoSyncFailure(applicationContext, "Health Connectの${detail}自動同期権限が不足しています")
             scheduleNextAutoSync(applicationContext)
             return Result.success()
         }
@@ -4131,7 +3667,7 @@ class AutoSyncWorker(
                 )
             },
             recordSuccess = { recordAutoSyncSuccess(applicationContext, it) },
-            recordFailure = { recordAutoSyncFailure(applicationContext, "失敗", workerErrorMessage(it)) },
+            recordFailure = { recordAutoSyncFailure(applicationContext, workerErrorMessage(it)) },
             scheduleNext = { scheduleNextAutoSync(applicationContext) }
         )
         // An appended WorkManager request depends on this worker completing successfully.
@@ -4175,6 +3711,15 @@ internal suspend fun syncSource(
     if (onFailure == null || isRetryableAutoSyncError(e)) throw e
     onFailure(e)
     null
+}
+
+private fun recentTimeRange(lookbackDays: Long = DEFAULT_LOOKBACK_DAYS): TimeRangeFilter {
+    val zone = ZoneId.systemDefault()
+    val today = LocalDate.now(zone)
+    return TimeRangeFilter.between(
+        today.minusDays(lookbackDays).atStartOfDay(zone).toInstant(),
+        today.plusDays(1).atStartOfDay(zone).toInstant()
+    )
 }
 
 private object HealthNotionSyncEngine {
@@ -4244,13 +3789,12 @@ private object HealthNotionSyncEngine {
             return syncVitalsToHealthConnect(client, config, lookbackDays, applicationPackageName)
         }
         val notion = NotionClient(config)
-        val existingPages = notion.readVitalPagesByMinute(lookbackDays).toMutableMap()
+        val existingPages = notion.readVitalPagesByMinute(lookbackDays)
         val measurements = latestVitalMeasurementsByMinute(readVitalMeasurements(client, lookbackDays))
         var synced = 0
         for (measurement in measurements) {
             coroutineContext.ensureActive()
-            val minute = measurement.measuredAt.toMinuteKey()
-            val existingPage = existingPages[minute]
+            val existingPage = existingPages[measurement.measuredAt.toMinuteKey()]
             if (existingPage == null) {
                 notion.createVitalPage(measurement)
                 synced++
@@ -4258,7 +3802,6 @@ private object HealthNotionSyncEngine {
                 notion.updateVitalPage(existingPage.id, measurement)
                 synced++
             }
-            existingPages[minute] = NotionVitalPage(existingPage?.id.orEmpty(), measurement)
         }
         return synced
     }
@@ -4273,13 +3816,12 @@ private object HealthNotionSyncEngine {
             return syncWeightToHealthConnect(client, config, lookbackDays, applicationPackageName)
         }
         val notion = NotionClient(config)
-        val existingPages = notion.readWeightPagesByMinute(lookbackDays).toMutableMap()
+        val existingPages = notion.readWeightPagesByMinute(lookbackDays)
         val measurements = latestWeightMeasurementsByMinute(readWeightMeasurements(client, lookbackDays))
         var synced = 0
         for (measurement in measurements) {
             coroutineContext.ensureActive()
-            val minute = measurement.measuredAt.toMinuteKey()
-            val existingPage = existingPages[minute]
+            val existingPage = existingPages[measurement.measuredAt.toMinuteKey()]
             if (existingPage == null) {
                 notion.createWeightPage(measurement)
                 synced++
@@ -4287,7 +3829,6 @@ private object HealthNotionSyncEngine {
                 notion.updateWeightPage(existingPage.id, measurement)
                 synced++
             }
-            existingPages[minute] = NotionWeightPage(existingPage?.id.orEmpty(), measurement)
         }
         return synced
     }
@@ -4422,15 +3963,6 @@ private object HealthNotionSyncEngine {
         return synced
     }
 
-    private fun recentTimeRange(lookbackDays: Long): TimeRangeFilter {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        return TimeRangeFilter.between(
-            today.minusDays(lookbackDays).atStartOfDay(zone).toInstant(),
-            today.plusDays(1).atStartOfDay(zone).toInstant()
-        )
-    }
-
     private suspend fun readDailyStepMeasurements(
         client: HealthConnectClient,
         lookbackDays: Long
@@ -4487,14 +4019,11 @@ private object HealthNotionSyncEngine {
         client: HealthConnectClient,
         lookbackDays: Long
     ): List<VitalMeasurement> {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        val start = today.minusDays(lookbackDays).atStartOfDay(zone).toInstant()
-        val end = today.plusDays(1).atStartOfDay(zone).toInstant()
+        val timeRange = recentTimeRange(lookbackDays)
         val bloodPressures = client.readRecords(
             ReadRecordsRequest(
                 recordType = BloodPressureRecord::class,
-                timeRangeFilter = TimeRangeFilter.between(start, end),
+                timeRangeFilter = timeRange,
                 ascendingOrder = true,
                 pageSize = 5000
             )
@@ -4502,7 +4031,7 @@ private object HealthNotionSyncEngine {
         val heartRateSamples = client.readRecords(
             ReadRecordsRequest(
                 recordType = HeartRateRecord::class,
-                timeRangeFilter = TimeRangeFilter.between(start, end),
+                timeRangeFilter = timeRange,
                 ascendingOrder = true,
                 pageSize = 5000
             )
@@ -4523,14 +4052,10 @@ private object HealthNotionSyncEngine {
         client: HealthConnectClient,
         lookbackDays: Long
     ): List<WeightMeasurement> {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        val start = today.minusDays(lookbackDays).atStartOfDay(zone).toInstant()
-        val end = today.plusDays(1).atStartOfDay(zone).toInstant()
         return client.readRecords(
             ReadRecordsRequest(
                 recordType = WeightRecord::class,
-                timeRangeFilter = TimeRangeFilter.between(start, end),
+                timeRangeFilter = recentTimeRange(lookbackDays),
                 ascendingOrder = true,
                 pageSize = 5000
             )
@@ -4571,38 +4096,10 @@ internal data class DailyStepMeasurement(
     val steps: Long
 )
 
-private data class DailyStepDebugMeasurement(
-    val measurement: DailyStepMeasurement,
-    val details: List<StepRecordDetail>
-)
-
-private data class StepRecordDetail(
-    val startTime: Instant,
-    val endTime: Instant,
-    val steps: Long,
-    val dataOriginPackageName: String,
-    val recordingMethod: Int
-)
-
-private data class StepDebugSyncResult(
-    val measurement: DailyStepMeasurement,
-    val details: List<StepRecordDetail>,
-    val operation: StepDebugOperation
-) {
-    val synced: Boolean
-        get() = operation != StepDebugOperation.SKIPPED
-}
-
-private enum class StepDebugOperation(val label: String) {
-    CREATED("作成"),
-    UPDATED("更新"),
-    SKIPPED("変更なし")
-}
-
 private data class NotionStepPage(
     val id: String,
     val recordedAt: Instant?,
-    val steps: Long? = null
+    val steps: Long?
 )
 
 private data class NotionVitalPage(
@@ -4919,7 +4416,7 @@ internal fun VitalMeasurement.toHealthConnectRecords(
     return records
 }
 
-private fun DailyStepMeasurement.toHealthConnectRecord(metadataId: String? = null): StepsRecord {
+private fun DailyStepMeasurement.toHealthConnectRecord(metadataId: String?): StepsRecord {
     val zone = ZoneId.systemDefault()
     val dayStart = date.atStartOfDay(zone).toInstant()
     val end = if (recordedAt.isAfter(dayStart)) recordedAt else dayStart.plusSeconds(1)
@@ -4953,8 +4450,7 @@ private class NotionClient(private val config: SyncConfig) {
         val response = request("GET", "https://api.notion.com/v1/data_sources/${validDataSourceId(dataSourceId)}")
         val parent = response.optJSONObject("parent")
         val databaseId = when (parent?.optString("type")) {
-            "database_id" -> parent.optString("database_id")
-            "data_source_id" -> parent.optString("database_id")
+            "database_id", "data_source_id" -> parent.optString("database_id")
             else -> null
         }?.takeIf { it.isNotBlank() }
         require(databaseId != null) {
@@ -4972,20 +4468,9 @@ private class NotionClient(private val config: SyncConfig) {
     fun latestWeightDate(lookbackDays: Long): NotionDateValue? =
         latestDateInSyncWindow(validDataSourceId(config.weightDataSourceId), config.weightMeasuredAtProperty, lookbackDays)
 
-    suspend fun readStepPagesByDate(lookbackDays: Long): Map<LocalDate, NotionStepPage> {
-        return readDatePagesByDate(
-            dataSourceId = validDataSourceId(config.stepsDataSourceId),
-            dateProperty = config.stepsDateProperty,
-            lookbackDays = lookbackDays
-        )
-    }
-
     suspend fun readStepMeasurements(lookbackDays: Long): List<DailyStepMeasurement> =
         readStepPagesByDate(lookbackDays).mapNotNull { (date, page) ->
-            val recordedAt = page.recordedAt ?: return@mapNotNull null
-            val steps = page.steps ?: return@mapNotNull null
-            if (steps <= 0L) return@mapNotNull null
-            DailyStepMeasurement(date, recordedAt, steps)
+            page.toMeasurement(date)?.takeIf { it.steps > 0L }
         }.sortedBy { it.recordedAt }
 
     fun createStepPage(steps: DailyStepMeasurement) {
@@ -5192,57 +4677,6 @@ private class NotionClient(private val config: SyncConfig) {
         }
     }
 
-    private fun readMeasurementTimes(
-        dataSourceId: String,
-        dateProperty: String,
-        lookbackDays: Long
-    ): Set<Instant> {
-        val zone = ZoneId.systemDefault()
-        val today = LocalDate.now(zone)
-        val windowStart = today.minusDays(lookbackDays).atStartOfDay(zone).toInstant().toNotionDateTime()
-        val windowEnd = today.plusDays(1).atStartOfDay(zone).toInstant().toNotionDateTime()
-        val measurementTimes = mutableSetOf<Instant>()
-        var cursor: String? = null
-
-        do {
-            val body = JSONObject()
-                .put(
-                    "filter",
-                    JSONObject().put(
-                        "and",
-                        JSONArray()
-                            .put(JSONObject().put("property", dateProperty).put("date", JSONObject().put("on_or_after", windowStart)))
-                            .put(JSONObject().put("property", dateProperty).put("date", JSONObject().put("before", windowEnd)))
-                    )
-                )
-                .put("page_size", 100)
-            cursor?.let { body.put("start_cursor", it) }
-
-            val response = request(
-                "POST",
-                "https://api.notion.com/v1/data_sources/${validDataSourceId(dataSourceId)}/query",
-                body
-            )
-            ensureCompleteQuery(response)
-            val results = response.optJSONArray("results") ?: JSONArray()
-            for (i in 0 until results.length()) {
-                results.optJSONObject(i)
-                    ?.optJSONObject("properties")
-                    ?.optJSONObject(dateProperty)
-                    ?.optJSONObject("date")
-                    ?.optString("start")
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { runCatching { Instant.parse(it) }.getOrNull() }
-                    ?.let { measurementTimes.add(it) }
-            }
-            cursor = response.optString("next_cursor").takeIf {
-                response.optBoolean("has_more") && it.isNotBlank()
-            }
-        } while (cursor != null)
-
-        return measurementTimes
-    }
-
     private fun latestDateInSyncWindow(dataSourceId: String, dateProperty: String, lookbackDays: Long): NotionDateValue? {
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
@@ -5278,11 +4712,9 @@ private class NotionClient(private val config: SyncConfig) {
         return latestStart?.toNotionDateValue()
     }
 
-    private suspend fun readDatePagesByDate(
-        dataSourceId: String,
-        dateProperty: String,
-        lookbackDays: Long
-    ): Map<LocalDate, NotionStepPage> {
+    suspend fun readStepPagesByDate(lookbackDays: Long): Map<LocalDate, NotionStepPage> {
+        val dataSourceId = validDataSourceId(config.stepsDataSourceId)
+        val dateProperty = config.stepsDateProperty
         val zone = ZoneId.systemDefault()
         val today = LocalDate.now(zone)
         val start = today.minusDays(lookbackDays).atStartOfDay(zone).toInstant().toNotionDateTime()
@@ -5323,18 +4755,15 @@ private class NotionClient(private val config: SyncConfig) {
             totalRowCount += results.length()
             for (i in 0 until results.length()) {
                 val page = results.optJSONObject(i) ?: continue
-                val value = page
-                    ?.optJSONObject("properties")
-                    ?.optJSONObject(dateProperty)
+                val properties = page.optJSONObject("properties") ?: continue
+                val value = properties.optJSONObject(dateProperty)
                     ?.optJSONObject("date")
                     ?.optString("start")
                     ?.takeIf { it.isNotBlank() }
                     ?.toNotionDateValue()
                     ?: continue
                 val pageId = page.optString("id").takeIf { it.isNotBlank() } ?: continue
-                val steps = page
-                    .optJSONObject("properties")
-                    ?.notionNumber(config.stepsProperty)
+                val steps = properties.notionNumber(config.stepsProperty)
                     ?.let(::notionStepCountOrNull)
                 val existing = pages[value.date]
                 if (existing == null || notionTimestampSortValue(existing.recordedAt) < notionTimestampSortValue(value.timestamp)) {
@@ -5577,15 +5006,6 @@ private fun healthPermissionTargets(permissions: Set<String>): List<String> = bu
     if (HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND in permissions) add("バックグラウンド")
 }.distinct()
 
-private val Int.label: String
-    get() = when (this) {
-        Metadata.RECORDING_METHOD_ACTIVELY_RECORDED -> "ACTIVELY_RECORDED"
-        Metadata.RECORDING_METHOD_AUTOMATICALLY_RECORDED -> "AUTOMATICALLY_RECORDED"
-        Metadata.RECORDING_METHOD_MANUAL_ENTRY -> "MANUAL_ENTRY"
-        Metadata.RECORDING_METHOD_UNKNOWN -> "UNKNOWN"
-        else -> "UNKNOWN($this)"
-    }
-
 private val DISPLAY_DATE_TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm")
 
 private val DATA_SOURCE_ID_PATTERN = Regex("^[A-Za-z0-9-]{16,128}$")
@@ -5598,19 +5018,14 @@ private const val MANUAL_PAGE_URL =
     "https://clb-biahoi.net/manual-health-notion-sync.html"
 
 private object GitHubReleaseClient {
-    fun latestRelease(): AppRelease? {
+    fun latestRelease(): SemanticVersion? {
         val releases = JSONArray(get(GITHUB_RELEASES_ENDPOINT))
         return (0 until releases.length())
             .asSequence()
             .mapNotNull { index -> releases.optJSONObject(index) }
             .filterNot { it.optBoolean("draft") }
-            .mapNotNull { release ->
-                val version = release.optString("tag_name")
-                    .toSemanticVersion()
-                    ?: return@mapNotNull null
-                AppRelease(version = version)
-            }
-            .maxByOrNull { it.version }
+            .mapNotNull { it.optString("tag_name").toSemanticVersion() }
+            .maxOrNull()
     }
 
     private fun get(endpoint: String): String {
@@ -5625,7 +5040,7 @@ private object GitHubReleaseClient {
         }
         val status = connection.responseCode
         val stream = if (status in 200..299) connection.inputStream else connection.errorStream
-        val text = stream?.let { BufferedReader(InputStreamReader(it, Charsets.UTF_8)).use { reader -> reader.readText() } }.orEmpty()
+        val text = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
         if (status !in 200..299) {
             throw IllegalStateException("GitHub Releases request failed with HTTP $status")
         }
@@ -5633,17 +5048,13 @@ private object GitHubReleaseClient {
     }
 }
 
-private data class AppRelease(
-    val version: SemanticVersion
-)
-
 internal class NotionSyncDataException(message: String) : RuntimeException(message)
 
 internal class NotionRequestException(
-    private val status: Int,
-    private val notionCode: String?,
-    private val notionMessage: String?,
-    private val requestId: String?
+    status: Int,
+    notionCode: String?,
+    notionMessage: String?,
+    requestId: String?
 ) : RuntimeException("Notion API request failed with HTTP $status") {
     val isRetryable: Boolean = status in NOTION_RETRYABLE_STATUS_CODES
 
