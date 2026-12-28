@@ -139,6 +139,7 @@ class SyncDirectionTest {
             setOf(
                 HealthPermission.getReadPermission(BloodPressureRecord::class),
                 HealthPermission.getWritePermission(BloodPressureRecord::class),
+                HealthPermission.getReadPermission(HeartRateRecord::class),
                 HealthPermission.getWritePermission(HeartRateRecord::class)
             ),
             SyncDirection.NOTION_TO_HEALTH_CONNECT.vitalsPermissions()
@@ -154,6 +155,24 @@ class SyncDirectionTest {
                 HealthPermission.getWritePermission(WeightRecord::class)
             ),
             SyncDirection.NOTION_TO_HEALTH_CONNECT.weightPermissions()
+        )
+    }
+
+    @Test
+    fun reverseVitalsSyncDetectsMissingHeartRateReadPermission() {
+        val config = config(
+            stepsDirection = SyncDirection.DISABLED,
+            vitalsDirection = SyncDirection.NOTION_TO_HEALTH_CONNECT
+        )
+        val granted = setOf(
+            HealthPermission.getReadPermission(BloodPressureRecord::class),
+            HealthPermission.getWritePermission(BloodPressureRecord::class),
+            HealthPermission.getWritePermission(HeartRateRecord::class)
+        )
+
+        assertEquals(
+            setOf(HealthPermission.getReadPermission(HeartRateRecord::class)),
+            config.requiredSyncPermissions() - granted
         )
     }
 
